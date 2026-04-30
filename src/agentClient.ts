@@ -5,6 +5,29 @@ export type AgentResponse =
       agent?: string;
     }
   | {
+      type: "file_read";
+      file_path: string;
+      content: string;
+      size_bytes: number;
+    }
+  | {
+      type: "file_write";
+      file_path: string;
+      content: string;
+      size_bytes: number;
+      message?: string;
+    }
+  | {
+      type: "files_list";
+      directory: string;
+      entries: Array<{
+        name: string;
+        type: "file" | "directory";
+        size_bytes?: number;
+        path: string;
+      }>;
+    }
+  | {
       type: "edit_file";
       file: string;
       content: string;
@@ -33,7 +56,8 @@ export async function callAgent(
 ): Promise<AgentResponse> {
   try {
     console.log("[Agent Client] Sending message to:", baseUrl + "/chat");
-    
+    console.log("[Agent Client] Context includes workspace_root:", context.workspace_root);
+
     const res = await fetch(`${baseUrl}/chat`, {
       method: "POST",
       headers: {
@@ -55,7 +79,7 @@ export async function callAgent(
 
     const data = await res.json();
     console.log("[Agent Client] Response received:", data);
-    
+
     return data as AgentResponse;
   } catch (error) {
     console.error("[Agent Client] Exception:", error);
