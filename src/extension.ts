@@ -17,4 +17,4 @@ export function activate(context: vscode.ExtensionContext) {
   console.log("Agent IDE extension activated!");
 }
 
-export function deactivate() {}
+export function deactivate() {} 
