@@ -1,15 +1,42 @@
 {
   "name": "agent-ide",
-  "displayName": "agent-ide",
-  "description": "",
-  "version": "0.0.1",
+  "displayName": "Agent IDE",
+  "description": "Connect your local AI agent to VS Code for intelligent code assistance. Chat with your agent, perform file operations, and get workspace-aware suggestions.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Your Name",
+    "email": "your-email@example.com"
+  },
+  "publisher": "your-publisher-name",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AdeelMalik22/agent_extension.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AdeelMalik22/agent_extension/issues"
+  },
+  "homepage": "https://github.com/AdeelMalik22/agent_extension#readme",
+  "keywords": [
+    "ai",
+    "agent",
+    "copilot",
+    "code-assistant",
+    "chat",
+    "local-ai",
+    "productivity"
+  ],
   "engines": {
-    "vscode": "^1.117.0"
+    "vscode": "^1.117.0",
+    "node": ">=14.0.0"
   },
   "categories": [
-    "Other"
+    "Other",
+    "AI"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onView:agentChat"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
@@ -26,16 +53,49 @@
         {
           "id": "agentChat",
           "name": "Chat",
-          "type": "webview"
+          "type": "webview",
+          "when": "true"
         }
       ]
     },
     "commands": [
       {
         "command": "agent-ide.openChat",
-        "title": "Open Agent Chat"
+        "title": "Agent IDE: Open Chat",
+        "description": "Opens the Agent IDE chat panel in the sidebar"
       }
-    ]
+    ],
+    "keybindings": [
+      {
+        "command": "agent-ide.openChat",
+        "key": "ctrl+shift+a",
+        "mac": "cmd+shift+a",
+        "when": "viewContainer:agentSidebar:visible"
+      }
+    ],
+    "configuration": {
+      "title": "Agent IDE",
+      "properties": {
+        "agentIde.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:3000",
+          "description": "URL of the local agent server",
+          "scope": "resource"
+        },
+        "agentIde.autoConfirmOperations": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically confirm file operations without prompting (use with caution)",
+          "scope": "resource"
+        },
+        "agentIde.maxMessageHistory": {
+          "type": "number",
+          "default": 100,
+          "description": "Maximum number of messages to keep in chat history",
+          "scope": "window"
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run package",
@@ -49,7 +109,9 @@
     "pretest": "npm run compile-tests && npm run compile && npm run lint",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "vscode-test"
+    "test": "vscode-test",
+    "dev": "npm run watch",
+    "build": "npm run compile"
   },
   "devDependencies": {
     "@types/vscode": "^1.116.0",
@@ -62,5 +124,12 @@
     "typescript": "^5.9.3",
     "@vscode/test-cli": "^0.0.12",
     "@vscode/test-electron": "^2.5.2"
+  },
+  "dependencies": {},
+  "comments": {
+    "activationEvents": "Extension activates when the agentChat view is first accessed",
+    "main": "Bundled extension entry point (produced by esbuild)",
+    "contributes.viewsContainers": "Adds Agent IDE icon to VS Code activity bar",
+    "contributes.configuration": "Settings for agent server URL and behavior customization"
   }
 }

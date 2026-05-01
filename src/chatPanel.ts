@@ -1,486 +1,733 @@
-import * as vscode from "vscode";
-import { callAgent } from "./agentClient";
-import { getContext } from "./context";
+/**
+ * Chat Panel - Main Webview UI and Message Handler
+ *
+ * Manages the chat webview interface and handles all communication between:
+ * - The VS Code extension (backend)
+ * - The webview UI (frontend)
+ * - The local agent server
+ *
+ * Features:
+ * - Real-time chat interface
+ * - File read/write operations with user confirmation
+ * - Diff visualization
+ * - File watcher for external changes
+ * - Markdown rendering with syntax highlighting
+ * - Code copy functionality
+ */
+
+import * as vscode from 'vscode';
+import { callAgent } from './agentClient';
+import { getContext } from './context';
 import {
   FileManager,
   getWorkspaceRoot,
   getCurrentFile,
   getSelectedText,
-} from "./fileManager";
+} from './fileManager';
 
+/**
+ * Provides the webview UI for the agent chat interface
+ *
+ * Implements VS Code's WebviewViewProvider to display a chat panel
+ * in the agent sidebar.
+ */
 export class ChatViewProvider implements vscode.WebviewViewProvider {
-  public static readonly viewType = "agentChat";
+  /** VS Code webview view type identifier */
+  public static readonly viewType = 'agentChat';
+
+  /** Reference to the webview instance */
   private webviewView?: vscode.WebviewView;
+
+  /** Flag to prevent concurrent message processing */
   private isProcessing = false;
+
+  /** File system operations manager */
   private fileManager: FileManager;
+
+  /** Watcher for external file changes */
   private fileWatcher?: vscode.FileSystemWatcher;
 
   constructor(private context: vscode.ExtensionContext) {
     this.fileManager = new FileManager(getWorkspaceRoot());
     this.setupFileWatcher();
+    console.log('[ChatPanel] Provider initialized');
   }
 
   /**
-   * Watch for external file changes and reload
+   * Set up file system watcher to detect external file changes
+   *
+   * When files are modified outside the editor (e.g., by the agent),
+   * this watcher notifies the user.
+   *
+   * @private
    */
-  private setupFileWatcher() {
-    const pattern = new vscode.RelativePattern(getWorkspaceRoot(), "**/*");
+  private setupFileWatcher(): void {
+    const pattern = new vscode.RelativePattern(getWorkspaceRoot(), '**/*');
     this.fileWatcher = vscode.workspace.createFileSystemWatcher(pattern);
 
     this.fileWatcher.onDidChange((uri) => {
-      console.log("[ChatPanel] File changed externally:", uri.fsPath);
+      console.log('[ChatPanel] 🔔 File changed externally:', uri.fsPath);
       this.reloadEditorFile(uri.fsPath);
     });
+
+    // Clean up on disposal
+    this.context.subscriptions.push(this.fileWatcher);
   }
 
   /**
-   * Reload file in editor if it's open
+   * Reload a file in the editor if it's currently open
+   *
+   * Notifies the user when an external file modification is detected.
+   *
+   * @param filePath - Absolute path to the file that changed
+   * @private
    */
-  private async reloadEditorFile(filePath: string) {
+  private async reloadEditorFile(filePath: string): Promise<void> {
+    // Find if this file is open in any editor
     const openEditor = vscode.window.visibleTextEditors.find(
       (editor) => editor.document.fileName === filePath
     );
 
     if (openEditor) {
-      console.log("[ChatPanel] Reloading file in editor:", filePath);
-      await openEditor.document.save();
-      // File will auto-reload, just inform user
-      this.webviewView?.webview.postMessage({
-        type: "assistantMessage",
-        content: `✅ File reloaded: ${vscode.workspace.asRelativePath(filePath)}`,
-      });
+      console.log('[ChatPanel] 🔄 Reloading file in editor:', filePath);
+
+      try {
+        // Save the document (triggers reload)
+        await openEditor.document.save();
+
+        // Notify user via chat
+        const relativePath = vscode.workspace.asRelativePath(filePath);
+        this.webviewView?.webview.postMessage({
+          type: 'assistantMessage',
+          content: `✅ File reloaded: \`${relativePath}\``,
+        });
+      } catch (error) {
+        console.error('[ChatPanel] Error reloading file:', error);
+      }
     }
   }
 
+  /**
+   * Resolve and initialize the webview view
+   *
+   * Called by VS Code when the webview is first created.
+   * Initializes the HTML content and sets up event listeners.
+   *
+   * @param webviewView - The webview instance
+   * @param context - Webview context
+   * @param token - Cancellation token
+   */
   public resolveWebviewView(
     webviewView: vscode.WebviewView,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     context: vscode.WebviewViewResolveContext,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     token: vscode.CancellationToken
-  ) {
-    console.log("[ChatPanel] resolveWebviewView called");
+  ): void {
+    console.log('[ChatPanel] Resolving webview view...');
+
     this.webviewView = webviewView;
 
+    // Configure webview options
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [this.context.extensionUri],
     };
 
+    // Set HTML content
     webviewView.webview.html = this.getHtmlContent();
-    console.log("[ChatPanel] HTML content set");
+    console.log('[ChatPanel] ✅ HTML content loaded');
 
-    webviewView.webview.onDidReceiveMessage(async (message) => {
-      console.log("[ChatPanel] ===== MESSAGE RECEIVED =====");
-      console.log("[ChatPanel] Type:", message.type);
-      console.log("[ChatPanel] Content:", message.text);
+    // Listen for messages from the webview
+    webviewView.webview.onDidReceiveMessage(
+      async (message: Record<string, unknown>) => {
+        console.log('[ChatPanel] 📨 Message received:', {
+          type: message.type,
+          hasContent: !!message.text,
+        });
 
-      if (message.type === "send" && message.text) {
-        console.log("[ChatPanel] ✓ Valid send message, processing...");
-        await this.handleUserMessage(message.text);
-      } else if (message.type === "permission_response") {
-        console.log("[ChatPanel] Permission response received:", message);
-        // Handle permission responses
-      } else {
-        console.error("[ChatPanel] ✗ Invalid message:", message);
+        if (message.type === 'send' && typeof message.text === 'string') {
+          console.log('[ChatPanel] ✅ Processing send message');
+          await this.handleUserMessage(message.text);
+        } else if (message.type === 'permission_response') {
+          console.log('[ChatPanel] 🔐 Permission response:', message);
+        } else {
+          console.warn('[ChatPanel] ⚠️  Unknown message type:', message.type);
+        }
       }
-    });
+    );
+
+    console.log('[ChatPanel] ✅ Webview initialized');
   }
 
-  private async handleUserMessage(userMessage: string) {
+  /**
+   * Handle user message from the chat input
+   *
+   * Process user message by:
+   * 1. Validating the message
+   * 2. Checking if already processing
+   * 3. Displaying user message in chat
+   * 4. Calling the agent
+   * 5. Handling the agent response
+   *
+   * @param userMessage - The message text from the user
+   * @private
+   */
+  private async handleUserMessage(userMessage: string): Promise<void> {
+    // Validate webview is ready
     if (!this.webviewView) {
-      console.error("[ChatPanel] ✗ webviewView is null");
+      console.error('[ChatPanel] ❌ Webview not available');
       return;
     }
 
+    // Prevent concurrent message processing
     if (this.isProcessing) {
-      console.warn("[ChatPanel] ⚠ Already processing a message, ignoring");
+      console.warn('[ChatPanel] ⚠️  Already processing, ignoring message');
+      this.webviewView.webview.postMessage({
+        type: 'assistantMessage',
+        content: '⏳ Please wait for the current message to finish processing...',
+      });
       return;
     }
 
     this.isProcessing = true;
-    console.log("[ChatPanel] 📤 Sending user message display");
-
-    // Show user message
-    this.webviewView.webview.postMessage({
-      type: "userMessage",
-      content: userMessage,
-    });
+    console.log('[ChatPanel] 🔄 Starting message processing');
 
     try {
+      // Show user message in chat
+      this.webviewView.webview.postMessage({
+        type: 'userMessage',
+        content: userMessage,
+      });
+
+      // Get current workspace context
       const context = getContext();
-      console.log("[ChatPanel] 📍 Got context with workspace_root:", context.workspace_root);
+      console.log('[ChatPanel] 📍 Context gathered:', {
+        workspace: context.workspace_name,
+        currentFile: context.current_file ? 'yes' : 'no',
+        openFiles: context.open_files.length,
+      });
 
       // Show loading state
       this.webviewView.webview.postMessage({
-        type: "loading",
-        content: "🤔 Thinking...",
+        type: 'loading',
+        content: '🤔 Thinking...',
       });
 
-      console.log("[ChatPanel] 🔗 Calling agent API...");
+      // Call the agent
+      console.log('[ChatPanel] 🔗 Calling agent server...');
+      const response = await callAgent(
+        userMessage,
+        context,
+        'http://localhost:3000'
+      );
 
-      const response = await callAgent(userMessage, context, "http://localhost:3000");
-
-      // Clear loading
+      // Clear loading state
       this.webviewView.webview.postMessage({
-        type: "clearLoading",
+        type: 'clearLoading',
       });
 
-      console.log("[ChatPanel] ✓ Got response, type:", response.type);
+      console.log('[ChatPanel] ✅ Response received:', response.type);
 
+      // Handle the agent response
       await this.handleAgentResponse(response);
     } catch (error) {
-      console.error("[ChatPanel] ✗ Exception caught:", error);
+      console.error('[ChatPanel] ❌ Error:', error);
 
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      this.webviewView.webview.postMessage({
-        type: "errorMessage",
-        content: `❌ Error: ${errorMsg}\n\nMake sure your agent is running at http://localhost:3000`,
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+
+      // Show error to user
+      this.webviewView?.webview.postMessage({
+        type: 'errorMessage',
+        content: `❌ **Error:** ${errorMessage}\n\n**Make sure** your agent is running at \`http://localhost:3000\``,
       });
     } finally {
       this.isProcessing = false;
-      console.log("[ChatPanel] ✓ Message processing complete");
+      console.log('[ChatPanel] ✅ Message processing complete');
     }
   }
 
   /**
-   * Handle different types of agent responses
+   * Route and handle different types of agent responses
+   *
+   * The agent can send various response types, each requiring different handling:
+   * - message: Simple text response
+   * - file_read: Display file content
+   * - file_write: Apply file changes
+   * - files_list: Show directory listing
+   * - edit_file: Edit file with diff
+   * - tool_call/tool_calls: Tool invocation results
+   * - error: Error messages
+   *
+   * @param response - The agent response object
+   * @private
    */
-  private async handleAgentResponse(response: any) {
-    if (!this.webviewView) {return;}
+  private async handleAgentResponse(response: Record<string, unknown>): Promise<void> {
+    if (!this.webviewView) {
+      console.warn('[ChatPanel] Webview not available for response');
+      return;
+    }
 
-    switch (response.type) {
-      case "message":
-        console.log("[ChatPanel] 💬 Sending message response");
+    const responseType = response.type as string;
+
+    console.log('[ChatPanel] 📤 Handling response type:', responseType);
+
+    switch (responseType) {
+      case 'message':
+        console.log('[ChatPanel] 💬 Message response');
         this.webviewView.webview.postMessage({
-          type: "assistantMessage",
+          type: 'assistantMessage',
           content: response.content,
         });
         break;
 
-      case "file_read":
+      case 'file_read':
+        console.log('[ChatPanel] 📖 File read response');
         await this.handleFileRead(response);
         break;
 
-      case "file_write":
+      case 'file_write':
+        console.log('[ChatPanel] ✍️  File write response');
         await this.handleFileWrite(response);
         break;
 
-      case "files_list":
+      case 'files_list':
+        console.log('[ChatPanel] 📂 Files list response');
         await this.handleFilesList(response);
         break;
 
-      case "edit_file":
+      case 'edit_file':
+        console.log('[ChatPanel] 🔧 Edit file response');
         await this.handleEditFile(response);
         break;
 
-      case "tool_calls":
-      case "tool_call":
-        console.log("[ChatPanel] 🔧 Sending tool response");
+      case 'tool_call':
+      case 'tool_calls':
+        console.log('[ChatPanel] 🛠️  Tool response');
         this.webviewView.webview.postMessage({
-          type: "assistantMessage",
-          content: (response as any).content || "Processing completed.",
+          type: 'assistantMessage',
+          content: (response.content as string) || 'Tool execution completed.',
         });
         break;
 
-      case "error":
-        console.log("[ChatPanel] ❌ Error response");
+      case 'error':
+        console.log('[ChatPanel] ❌ Error response');
         this.webviewView.webview.postMessage({
-          type: "errorMessage",
-          content: `❌ Error: ${(response as any).content}`,
+          type: 'errorMessage',
+          content: `❌ **Agent Error:** ${response.content}`,
         });
         break;
 
       default:
-        console.log("[ChatPanel] ℹ️ Generic response");
+        console.log('[ChatPanel] ℹ️  Generic response');
         this.webviewView.webview.postMessage({
-          type: "assistantMessage",
-          content: (response as any).content || "Response received.",
+          type: 'assistantMessage',
+          content: (response.content as string) || 'Response received.',
         });
     }
   }
 
   /**
-   * Handle file read requests from agent
+   * Handle file read request
+   *
+   * Displays the file content to the user and offers to open in editor.
+   *
+   * @param response - File read response from agent
+   * @private
    */
-  private async handleFileRead(response: any) {
-    const filePath = response.file_path;
-    const content = response.content;
-    const size = response.size_bytes;
+  private async handleFileRead(response: Record<string, unknown>): Promise<void> {
+    const filePath = response.file_path as string;
+    const content = response.content as string;
+    const sizeBytes = response.size_bytes as number;
 
-    if (!this.webviewView) {return;}
+    if (!this.webviewView) {
+      return;
+    }
 
-    console.log("[ChatPanel] 📖 File read from agent:", filePath);
+    console.log('[ChatPanel] Reading:', filePath, `(${sizeBytes} bytes)`);
 
-    // Show the file content to user
+    // Display file content in chat with syntax highlighting
+    const fileSize = this.formatBytes(sizeBytes);
     this.webviewView.webview.postMessage({
-      type: "assistantMessage",
-      content: `📖 Read file: \`${filePath}\` (${size} bytes)\n\n\`\`\`\n${content}\n\`\`\``,
+      type: 'assistantMessage',
+      content:
+        `📖 **Read file:** \`${filePath}\` (${fileSize})\n\n` +
+        '```\n' +
+        content +
+        '\n```',
     });
 
-    // Offer to open it in editor
+    // Offer to open in editor
     const choice = await vscode.window.showInformationMessage(
       `Agent read: ${filePath}`,
-      "📂 Open in Editor",
-      "✅ OK"
+      { detail: 'Would you like to open this file in the editor?' },
+      '📂 Open in Editor',
+      '✅ OK'
     );
 
-    if (choice === "📂 Open in Editor") {
-      const fullPath = require("path").join(
-        getWorkspaceRoot(),
-        filePath
-      );
-      const doc = await vscode.workspace.openTextDocument(fullPath);
-      await vscode.window.showTextDocument(doc);
-    }
-  }
-
-  /**
-   * Handle file write requests from agent
-   */
-  private async handleFileWrite(response: any) {
-    const filePath = response.file_path;
-    const newContent = response.content;
-    const size = response.size_bytes;
-
-    if (!this.webviewView) {return;}
-
-    console.log("[ChatPanel] ✏️ File write requested:", filePath);
-
-    // Get old content for diff if file exists
-    let oldContent = "";
-    try {
-      oldContent = await this.fileManager.readFile(filePath);
-    } catch {
-      oldContent = "(new file)";
-    }
-
-    // Calculate and show diff
-    const diffs =
-      oldContent === "(new file)"
-        ? []
-        : this.fileManager.calculateDiff(oldContent as any, newContent);
-
-    const diffDisplay =
-      oldContent === "(new file)"
-        ? "🆕 New file"
-        : this.fileManager.formatDiffForDisplay(filePath, diffs);
-
-    // Show preview and ask for permission
-    const choice = await vscode.window.showWarningMessage(
-      `Agent wants to write: ${filePath}`,
-      { modal: true },
-      "✅ Apply Changes",
-      "📊 Show Preview",
-      "❌ Reject"
-    );
-
-    if (choice === "✅ Apply Changes") {
+    if (choice === '📂 Open in Editor') {
       try {
-        await this.fileManager.writeFile(filePath, newContent);
-        console.log("[ChatPanel] ✅ File written:", filePath);
-
-        this.webviewView.webview.postMessage({
-          type: "assistantMessage",
-          content: `✅ File updated: \`${filePath}\` (${size} bytes)\n\n${diffDisplay}`,
-        });
-
-        // Open the file in editor
-        const fullPath = require("path").join(getWorkspaceRoot(), filePath);
+        const fullPath = this.fileManager.getRelativePath(filePath);
         const doc = await vscode.workspace.openTextDocument(fullPath);
         await vscode.window.showTextDocument(doc);
+        console.log('[ChatPanel] Opened file in editor:', filePath);
       } catch (error) {
-        console.error("[ChatPanel] ❌ Failed to write file:", error);
+        console.error('[ChatPanel] Failed to open file:', error);
+      }
+    }
+  }
+
+  /**
+   * Handle file write request
+   *
+   * Creates or overwrites a file after user confirmation.
+   *
+   * @param response - File write response from agent
+   * @private
+   */
+  private async handleFileWrite(response: Record<string, unknown>): Promise<void> {
+    const filePath = response.file_path as string;
+    const content = response.content as string;
+    const sizeBytes = response.size_bytes as number;
+    const message = response.message as string | undefined;
+
+    if (!this.webviewView) {
+      return;
+    }
+
+    console.log('[ChatPanel] File write requested:', filePath);
+
+    // Ask user for confirmation
+    const choice = await vscode.window.showInformationMessage(
+      `Agent wants to write: ${filePath}`,
+      {
+        detail:
+          message ||
+          'The agent wants to create or modify this file. Do you want to proceed?',
+      },
+      '✅ Write File',
+      '❌ Cancel'
+    );
+
+    if (choice === '✅ Write File') {
+      try {
+        await this.fileManager.writeFile(filePath, content);
+        const fileSize = this.formatBytes(sizeBytes);
+
+        console.log('[ChatPanel] File written successfully:', filePath);
+
         this.webviewView.webview.postMessage({
-          type: "errorMessage",
-          content: `❌ Failed to write file: ${(error as Error).message}`,
+          type: 'assistantMessage',
+          content:
+            `✅ **File written:** \`${filePath}\` (${fileSize})\n\n` +
+            '```\n' +
+            content +
+            '\n```',
+        });
+
+        // Offer to open in editor
+        const openChoice = await vscode.window.showInformationMessage(
+          `File created: ${filePath}`,
+          '📂 Open in Editor',
+          '✅ OK'
+        );
+
+        if (openChoice === '📂 Open in Editor') {
+          const doc = await vscode.workspace.openTextDocument(filePath);
+          await vscode.window.showTextDocument(doc);
+        }
+      } catch (error) {
+        console.error('[ChatPanel] Failed to write file:', error);
+        this.webviewView.webview.postMessage({
+          type: 'errorMessage',
+          content: `❌ Failed to write file: ${error}`,
         });
       }
-    } else if (choice === "📊 Show Preview") {
-      // Open as new untitled document for preview
-      const doc = await vscode.workspace.openTextDocument({
-        language: this.getLanguageFromPath(filePath),
-        content: newContent,
-      });
-      await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
-
-      this.webviewView.webview.postMessage({
-        type: "assistantMessage",
-        content: `📊 Preview opened for \`${filePath}\`\n\n${diffDisplay}`,
-      });
     } else {
-      console.log("[ChatPanel] ❌ File write rejected by user");
+      console.log('[ChatPanel] File write cancelled by user');
       this.webviewView.webview.postMessage({
-        type: "assistantMessage",
-        content: `❌ Rejected changes to \`${filePath}\``,
+        type: 'assistantMessage',
+        content: '⚠️  File write cancelled.',
       });
     }
   }
 
   /**
-   * Handle files list requests from agent
+   * Handle directory listing response
+   *
+   * Formats and displays a directory structure to the user.
+   *
+   * @param response - Files list response from agent
+   * @private
    */
-  private async handleFilesList(response: any) {
-    const directory = response.directory;
-    const entries = response.entries;
+  private async handleFilesList(response: Record<string, unknown>): Promise<void> {
+    const directory = response.directory as string;
+    const entries = response.entries as Array<{
+      name: string;
+      type: 'file' | 'directory';
+      size_bytes?: number;
+      path: string;
+    }>;
 
-    if (!this.webviewView) {return;}
+    if (!this.webviewView) {
+      return;
+    }
 
-    console.log("[ChatPanel] 📁 Directory listing:", directory);
+    console.log('[ChatPanel] Listing directory:', directory);
 
-    let listing = `📁 Directory: \`${directory}\`\n\n`;
-    listing += `Total entries: ${entries.length}\n\n`;
+    let content = `📂 **Directory: \`${directory}\`**\n\n`;
+    content += '| Type | Name | Size |\n';
+    content += '|------|------|------|\n';
 
     for (const entry of entries) {
-      const icon = entry.type === "directory" ? "📁" : "📄";
-      const size = entry.size_bytes ? ` (${entry.size_bytes} bytes)` : "";
-      listing += `${icon} \`${entry.name}\`${size}\n`;
+      const typeIcon = entry.type === 'directory' ? '📁' : '📄';
+      const sizeStr =
+        entry.size_bytes !== undefined
+          ? this.formatBytes(entry.size_bytes)
+          : '—';
+
+      content += `| ${typeIcon} ${entry.type} | \`${entry.name}\` | ${sizeStr} |\n`;
     }
 
     this.webviewView.webview.postMessage({
-      type: "assistantMessage",
-      content: listing,
+      type: 'assistantMessage',
+      content,
     });
   }
 
   /**
-   * Handle old-style edit_file response (for backwards compatibility)
+   * Handle file edit request
+   *
+   * Shows diff of changes before applying them to the file.
+   *
+   * @param response - Edit file response from agent
+   * @private
    */
-  private async handleEditFile(response: any) {
-    console.log("[ChatPanel] ✏️ File edit requested (legacy)");
-    const choice = await vscode.window.showWarningMessage(
-      `Agent wants to edit ${(response as any).file}`,
-      "✅ Apply",
-      "📊 Preview",
-      "❌ Reject"
-    );
+  private async handleEditFile(response: Record<string, unknown>): Promise<void> {
+    const file = response.file as string;
+    const newContent = response.content as string;
 
-    if (choice === "✅ Apply") {
-      await this.applyFileEdit(
-        (response as any).file,
-        (response as any).content
-      );
-      this.webviewView?.webview.postMessage({
-        type: "assistantMessage",
-        content: `✅ Applied changes to ${(response as any).file}`,
+    if (!this.webviewView) {
+      return;
+    }
+
+    console.log('[ChatPanel] File edit requested:', file);
+
+    try {
+      // Get old content for diff
+      const oldContent = await this.fileManager.readFile(file);
+
+      // Calculate diff
+      const diffs = this.fileManager.calculateDiff(oldContent, newContent);
+      const diffDisplay = this.fileManager.formatDiffForDisplay(file, diffs);
+
+      // Show diff to user
+      this.webviewView.webview.postMessage({
+        type: 'assistantMessage',
+        content: diffDisplay,
       });
-    } else if (choice === "📊 Preview") {
-      const doc = await vscode.workspace.openTextDocument(
-        vscode.Uri.file((response as any).file)
+
+      // Ask for confirmation
+      const choice = await vscode.window.showInformationMessage(
+        `Agent wants to edit: ${file}`,
+        {
+          detail: `${diffs.length} line(s) will be changed. Do you want to proceed?`,
+        },
+        '✅ Apply Changes',
+        '❌ Cancel'
       );
-      vscode.window.showTextDocument(doc);
+
+      if (choice === '✅ Apply Changes') {
+        await this.fileManager.writeFile(file, newContent);
+
+        console.log('[ChatPanel] File edited successfully:', file);
+
+        this.webviewView.webview.postMessage({
+          type: 'assistantMessage',
+          content: `✅ **File updated:** \`${file}\` (${diffs.length} changes applied)`,
+        });
+
+        // Offer to open in editor
+        const openChoice = await vscode.window.showInformationMessage(
+          `File modified: ${file}`,
+          '📂 Open in Editor',
+          '✅ OK'
+        );
+
+        if (openChoice === '📂 Open in Editor') {
+          const doc = await vscode.workspace.openTextDocument(file);
+          await vscode.window.showTextDocument(doc);
+        }
+      } else {
+        console.log('[ChatPanel] Edit cancelled by user');
+        this.webviewView.webview.postMessage({
+          type: 'assistantMessage',
+          content: '⚠️  Edit cancelled.',
+        });
+      }
+    } catch (error) {
+      console.error('[ChatPanel] Error handling edit:', error);
+      this.webviewView.webview.postMessage({
+        type: 'errorMessage',
+        content: `❌ Error: ${error}`,
+      });
     }
   }
 
   /**
-   * Legacy file edit method
+   * Generate the HTML content for the webview
+   *
+   * Creates a self-contained chat interface with:
+   * - Message display area with Markdown rendering
+   * - User input textarea
+   * - Send button
+   * - Code syntax highlighting with copy button
+   *
+   * @returns HTML string for the webview
+   * @private
    */
-  private async applyFileEdit(file: string, content: string) {
-    const uri = vscode.Uri.file(file);
-    const doc = await vscode.workspace.openTextDocument(uri);
-    const editor = await vscode.window.showTextDocument(doc);
-
-    const fullRange = new vscode.Range(
-      doc.positionAt(0),
-      doc.positionAt(doc.getText().length)
-    );
-
-    await editor.edit((editBuilder) => {
-      editBuilder.replace(fullRange, content);
-    });
-  }
-
-  /**
-   * Get language from file extension
-   */
-  private getLanguageFromPath(filePath: string): string {
-    const ext = filePath.split(".").pop()?.toLowerCase();
-    const langMap: Record<string, string> = {
-      py: "python",
-      ts: "typescript",
-      js: "javascript",
-      tsx: "typescriptreact",
-      jsx: "javascriptreact",
-      json: "json",
-      md: "markdown",
-      yaml: "yaml",
-      yml: "yaml",
-      sh: "bash",
-      sql: "sql",
-      html: "html",
-      css: "css",
-      xml: "xml",
-    };
-    return langMap[ext || ""] || "plaintext";
-  }
-
-  private getHtmlContent() {
+  private getHtmlContent(): string {
     return `
       <!DOCTYPE html>
-      <html>
+      <html lang="en">
       <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Agent IDE Chat</title>
+        
         <style>
+          * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+          }
+
           body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-            padding: 16px;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
             background-color: var(--vscode-editor-background);
             color: var(--vscode-editor-foreground);
-            margin: 0;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            padding: 16px;
+            gap: 12px;
           }
-          
+
           h2 {
-            margin: 0 0 16px 0;
             font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
           }
-          
+
           #chatContainer {
             flex: 1;
             overflow-y: auto;
-            margin-bottom: 16px;
-            padding: 12px;
-            background-color: var(--vscode-input-background);
-            border-radius: 4px;
-            border: 1px solid var(--vscode-input-border);
+            padding-right: 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
           }
-          
+
+          #chatContainer::-webkit-scrollbar {
+            width: 8px;
+          }
+
+          #chatContainer::-webkit-scrollbar-track {
+            background: transparent;
+          }
+
+          #chatContainer::-webkit-scrollbar-thumb {
+            background: var(--vscode-scrollbarSlider-background);
+            border-radius: 4px;
+          }
+
+          #chatContainer::-webkit-scrollbar-thumb:hover {
+            background: var(--vscode-scrollbarSlider-hoverBackground);
+          }
+
           .message {
-            margin-bottom: 12px;
-            padding: 8px;
-            border-radius: 4px;
-            line-height: 1.4;
+            padding: 12px;
+            border-radius: 6px;
+            line-height: 1.5;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
           }
-          
+
+          .message p {
+            margin-bottom: 8px;
+          }
+
+          .message p:last-child {
+            margin-bottom: 0;
+          }
+
           .userMessage {
             background-color: var(--vscode-button-background);
             color: var(--vscode-button-foreground);
-            margin-left: 40px;
-            text-align: right;
+            border-radius: 8px;
+            padding: 12px 16px;
+            align-self: flex-end;
+            max-width: 85%;
+            word-break: break-word;
           }
-          
+
           .assistantMessage {
             background-color: transparent;
             border-left: 3px solid var(--vscode-button-background);
             padding-left: 12px;
             margin-right: 20px;
           }
-          
+
+          .assistantMessage code {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+            font-size: 0.9em;
+          }
+
+          .assistantMessage table {
+            border-collapse: collapse;
+            margin: 12px 0;
+            width: 100%;
+            font-size: 0.9em;
+          }
+
+          .assistantMessage table th,
+          .assistantMessage table td {
+            padding: 8px;
+            text-align: left;
+            border-bottom: 1px solid var(--vscode-panel-border);
+          }
+
+          .assistantMessage table th {
+            background-color: var(--vscode-button-background);
+            font-weight: 600;
+          }
+
           .errorMessage {
             color: #ff6b6b;
+            background-color: rgba(255, 107, 107, 0.1);
             border-left: 3px solid #ff6b6b;
             padding-left: 12px;
           }
-          
+
           .loadingMessage {
             font-style: italic;
             color: var(--vscode-descriptionForeground);
           }
-          
+
           .inputContainer {
             display: flex;
             gap: 8px;
+            padding-top: 8px;
+            border-top: 1px solid var(--vscode-panel-border);
           }
-          
+
           textarea {
             flex: 1;
             padding: 10px;
@@ -494,12 +741,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             max-height: 100px;
             resize: vertical;
           }
-          
+
           textarea:focus {
             outline: none;
             border-color: var(--vscode-focusBorder);
           }
-          
+
+          textarea::placeholder {
+            color: var(--vscode-input-placeholderForeground);
+          }
+
           button {
             padding: 10px 16px;
             background-color: var(--vscode-button-background);
@@ -511,9 +762,56 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             font-weight: 600;
             min-width: 80px;
           }
-          
+
           button:hover {
             background-color: var(--vscode-button-hoverBackground);
+          }
+
+          button:active {
+            opacity: 0.8;
+          }
+
+          /* Code block styling */
+          .codeBlock {
+            background: var(--vscode-editor-background);
+            border: 1px solid var(--vscode-panel-border);
+            border-radius: 4px;
+            margin: 8px 0;
+            overflow: hidden;
+          }
+
+          .codeBlockHeader {
+            background: var(--vscode-editor-inlineValuesForeground);
+            padding: 8px 12px;
+            font-size: 11px;
+            color: var(--vscode-descriptionForeground);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+          }
+
+          .codeBlockContent {
+            padding: 12px;
+            overflow-x: auto;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+            font-size: 12px;
+            color: var(--vscode-editor-foreground);
+            white-space: pre-wrap;
+            word-wrap: break-word;
+          }
+
+          .copyBtn {
+            padding: 2px 8px;
+            font-size: 11px;
+            background: var(--vscode-button-background);
+            color: var(--vscode-button-foreground);
+            border: none;
+            border-radius: 2px;
+            cursor: pointer;
+          }
+
+          .copyBtn:hover {
+            background: var(--vscode-button-hoverBackground);
           }
         </style>
       </head>
@@ -521,162 +819,244 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <h2>🤖 Agent IDE Chat</h2>
         <div id="chatContainer"></div>
         <div class="inputContainer">
-          <textarea id="msgInput" placeholder="Ask your agent something..."></textarea>
+          <textarea
+            id="msgInput"
+            placeholder="Ask your agent something...\\n(Shift+Enter for new line)"
+          ></textarea>
           <button id="sendBtn">Send</button>
         </div>
-        
+
         <script>
+          // ============================================
+          // VS Code API Initialization
+          // ============================================
           let vscode;
           try {
             vscode = acquireVsCodeApi();
-            console.log("[CHAT] VS Code API ready");
+            console.log('[Chat UI] VS Code API acquired');
           } catch (err) {
-            console.error("[CHAT] Failed to acquire VS Code API:", err);
+            console.error('[Chat UI] Failed to acquire VS Code API:', err);
+            document.body.innerHTML = '<p style="color: red;">Error: Could not initialize VS Code API</p>';
           }
-          
+
+          // ============================================
+          // DOM Elements
+          // ============================================
           const chatDiv = document.getElementById('chatContainer');
           const inputBox = document.getElementById('msgInput');
           const sendButton = document.getElementById('sendBtn');
-          
-          console.log("[CHAT] DOM Elements:", {
-            chat: !!chatDiv,
-            input: !!inputBox,
-            button: !!sendButton
+
+          console.log('[Chat UI] DOM ready:', {
+            chatDiv: !!chatDiv,
+            inputBox: !!inputBox,
+            sendButton: !!sendButton,
           });
-          
-          // Parse markdown and code blocks
+
+          // ============================================
+          // Markdown & Code Block Parser
+          // ============================================
+          /**
+           * Parse Markdown text and convert to HTML
+           * Supports:
+           * - Code blocks with syntax highlighting
+           * - Bold (**text**)
+           * - Italic (*text*)
+           * - Inline code (\`text\`)
+           * - Line breaks
+           * - Tables
+           */
           function parseMarkdown(text) {
-            // Escape HTML
+            // Escape HTML special characters
             let html = text
               .replace(/&/g, '&amp;')
               .replace(/</g, '&lt;')
               .replace(/>/g, '&gt;');
-            
-            // Split by code blocks
+
             const parts = [];
-            const codeBlockRegex = /\`\`\`(\w*)\n([\s\S]*?)\`\`\`/g;
+            const codeBlockRegex = /\`\`\`(\\w*)\\n([\\s\\S]*?)\`\`\`/g;
             let lastIndex = 0;
             let match;
-            
+
+            // Extract code blocks
             while ((match = codeBlockRegex.exec(html)) !== null) {
               if (match.index > lastIndex) {
-                parts.push({ type: 'text', content: html.substring(lastIndex, match.index) });
+                parts.push({
+                  type: 'text',
+                  content: html.substring(lastIndex, match.index),
+                });
               }
-              parts.push({ 
-                type: 'code', 
-                language: match[1] || 'text', 
-                code: match[2] 
+              parts.push({
+                type: 'code',
+                language: match[1] || 'text',
+                code: match[2],
               });
               lastIndex = match.index + match[0].length;
             }
-            
+
+            // Add remaining text
             if (lastIndex < html.length) {
-              parts.push({ type: 'text', content: html.substring(lastIndex) });
+              parts.push({
+                type: 'text',
+                content: html.substring(lastIndex),
+              });
             }
-            
-            // Convert to HTML
-            return parts.map(part => {
-              if (part.type === 'code') {
-                const lang = part.language || 'text';
-                const code = part.code.trim();
-                const blockId = 'code-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
-                return \`<div style="background:#1e1e1e;border:1px solid #444;border-radius:4px;margin:8px 0;overflow:hidden;">
-                  <div style="background:#2d2d30;padding:8px 12px;font-size:11px;color:#999;display:flex;justify-content:space-between;">
-                    <span style="text-transform:capitalize;">\${lang}</span>
-                    <button onclick="copyCode('\${blockId}')" style="padding:2px 8px;font-size:11px;cursor:pointer;background:#0e639c;color:#fff;border:none;border-radius:2px;">📋 Copy</button>
-                  </div>
-                  <div style="padding:12px;overflow-x:auto;font-family:'Courier New',monospace;font-size:12px;color:#d4d4d4;white-space:pre-wrap;word-wrap:break-word;">
-                    <code id="\${blockId}">\${code}</code>
-                  </div>
-                </div>\`;
-              } else {
-                // Process text with markdown
-                let content = part.content;
-                // Bold
-                content = content.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-                // Italic
-                content = content.replace(/\*(.*?)\*/g, '<em>$1</em>');
-                // Inline code
-                content = content.replace(/\`([^\`]+)\`/g, '<code style="background:rgba(255,255,255,0.1);padding:2px 6px;border-radius:3px;font-family:monospace;font-size:0.9em;">$1</code>');
-                // Line breaks
-                content = content.replace(/\n/g, '<br>');
-                return '<p style="margin:0 0 8px 0;line-height:1.5;">' + content + '</p>';
-              }
-            }).join('');
+
+            // Convert parts to HTML
+            return parts
+              .map((part) => {
+                if (part.type === 'code') {
+                  const lang = part.language || 'text';
+                  const code = part.code.trim();
+                  const blockId =
+                    'code-' +
+                    Date.now() +
+                    '-' +
+                    Math.random().toString(36).substr(2, 9);
+
+                  return \`
+                    <div class="codeBlock">
+                      <div class="codeBlockHeader">
+                        <span style="text-transform: capitalize;">\${lang}</span>
+                        <button class="copyBtn" onclick="copyCode('\${blockId}')">
+                          📋 Copy
+                        </button>
+                      </div>
+                      <div class="codeBlockContent">
+                        <code id="\${blockId}">\${code}</code>
+                      </div>
+                    </div>
+                  \`;
+                } else {
+                  // Process Markdown in text
+                  let content = part.content;
+
+                  // Bold
+                  content = content.replace(/\\*\\*(.*?)\\*\\*/g, '<strong>$1</strong>');
+
+                  // Italic
+                  content = content.replace(/\\*(.*?)\\*/g, '<em>$1</em>');
+
+                  // Inline code
+                  content = content.replace(
+                    /\`([^\`]+)\`/g,
+                    '<code style="background:rgba(255,255,255,0.1);padding:2px 6px;border-radius:3px;font-family:monospace;font-size:0.9em;">$1</code>'
+                  );
+
+                  // Line breaks
+                  content = content.replace(/\\n/g, '<br>');
+
+                  return (
+                    '<p style="margin: 0 0 8px 0; line-height: 1.5;">' +
+                    content +
+                    '</p>'
+                  );
+                }
+              })
+              .join('');
           }
-          
+
+          // ============================================
+          // Code Copy Handler
+          // ============================================
+          /**
+           * Copy code block content to clipboard
+           */
           function copyCode(elementId) {
             const codeElement = document.getElementById(elementId);
+            if (!codeElement) return;
+
             const code = codeElement.textContent;
-            
-            navigator.clipboard.writeText(code).then(() => {
-              const btn = event.target;
-              const originalText = btn.textContent;
-              btn.textContent = '✅ Copied!';
-              setTimeout(() => {
-                btn.textContent = originalText;
-              }, 2000);
-            }).catch(err => {
-              console.error('Failed to copy:', err);
-            });
+            navigator.clipboard
+              .writeText(code)
+              .then(() => {
+                // Update button text
+                const btn = event.target;
+                const originalText = btn.textContent;
+                btn.textContent = '✅ Copied!';
+                setTimeout(() => {
+                  btn.textContent = originalText;
+                }, 2000);
+              })
+              .catch((err) => {
+                console.error('Copy failed:', err);
+              });
           }
-          
+
+          // ============================================
+          // Message Display
+          // ============================================
+          /**
+           * Add a message to the chat display
+           */
           function addMessage(type, text) {
             const div = document.createElement('div');
             div.className = 'message ' + type;
-            
+
             if (type === 'assistantMessage') {
               div.innerHTML = parseMarkdown(text);
-            } else {
+            } else if (type === 'userMessage') {
               div.textContent = text;
+            } else {
+              div.innerHTML = parseMarkdown(text);
             }
-            
+
             chatDiv.appendChild(div);
+            // Auto-scroll to bottom
             chatDiv.scrollTop = chatDiv.scrollHeight;
           }
-          
+
+          // ============================================
+          // User Input & Send
+          // ============================================
+          /**
+           * Handle send button click
+           */
           function handleSend() {
-            console.log("[CHAT] Send clicked");
             const msg = inputBox.value.trim();
-            
+
             if (!msg) {
-              console.warn("[CHAT] Empty message");
+              console.warn('[Chat UI] Empty message');
               return;
             }
-            
-            console.log("[CHAT] Message:", msg);
+
+            console.log('[Chat UI] Sending message:', msg.substring(0, 50) + '...');
+
+            // Display user message
             addMessage('userMessage', msg);
             inputBox.value = '';
             inputBox.focus();
-            
+
+            // Post to extension
             if (vscode) {
-              console.log("[CHAT] Posting message to extension");
-              vscode.postMessage({ type: 'send', text: msg });
-              console.log("[CHAT] ✓ Posted");
+              vscode.postMessage({
+                type: 'send',
+                text: msg,
+              });
             } else {
-              console.error("[CHAT] vscode not available");
-              addMessage('errorMessage', 'ERROR: VS Code API not ready');
+              addMessage('errorMessage', '❌ ERROR: VS Code API not available');
             }
           }
-          
-          // Button click
+
+          // ============================================
+          // Event Listeners
+          // ============================================
           sendButton.addEventListener('click', handleSend);
-          console.log("[CHAT] Click listener attached");
-          
-          // Enter key (not Shift+Enter)
+
+          // Enter to send, Shift+Enter for newline
           inputBox.addEventListener('keypress', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               handleSend();
             }
           });
-          console.log("[CHAT] Keypress listener attached");
-          
-          // Messages from extension
+
+          // ============================================
+          // Extension Messages
+          // ============================================
           window.addEventListener('message', (e) => {
             const msg = e.data;
-            console.log("[CHAT] Message from extension:", msg);
-            
+            console.log('[Chat UI] Message from extension:', msg.type);
+
             if (msg.type === 'assistantMessage') {
               addMessage('assistantMessage', msg.content);
             } else if (msg.type === 'errorMessage') {
@@ -688,11 +1068,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               if (loading) loading.remove();
             }
           });
-          
-          console.log("[CHAT] ✓✓✓ CHAT READY");
+
+          console.log('[Chat UI] ✅ Chat interface ready!');
         </script>
       </body>
       </html>
     `;
+  }
+
+  /**
+   * Format bytes to human-readable size
+   *
+   * @param bytes - Number of bytes
+   * @returns Formatted size string (e.g., "1.5 KB")
+   * @private
+   */
+  private formatBytes(bytes: number): string {
+    if (bytes === 0) return '0 B';
+
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   }
 }
